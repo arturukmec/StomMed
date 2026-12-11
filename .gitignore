@@ -1,0 +1,12 @@
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.idea/
+
+корзина/
+data/
+*.db
+*.sqlite3
+card_result.txt
