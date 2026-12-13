@@ -7,6 +7,12 @@ __pycache__/
 
 корзина/
 data/
+models/
+dist/
+build/
 *.db
 *.sqlite3
 card_result.txt
+/.txt
+StomMed.spec
+run_exe.py

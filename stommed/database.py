@@ -2,12 +2,13 @@ import math
 import re
 import sqlite3
 import struct
+import time
 from pathlib import Path
 from typing import Any
 
 
 class SemanticDatabase:
-    """Класс работы с локальной семантической БД stommed.db (поддерживает и векторный, и ключевой поиск)."""
+    """Класс работы с локальной семантической БД stommed.db (векторный и ключевой поиск)."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
@@ -119,26 +120,48 @@ class SemanticDatabase:
             conn.commit()
         return True
 
-    def vectorize_missing(self, vectorizer: Any) -> dict[str, int]:
-        """Заполняет пустые BLOB-векторы в таблицах icd10_codes и templates через переданный векторизатор."""
+    def vectorize_missing(
+        self,
+        vectorizer: Any,
+        force: bool = False,
+        include_hints: bool = False,
+    ) -> dict[str, int]:
+        """Заполняет BLOB-векторы в таблицах icd10_codes и templates через переданный векторизатор."""
+        t0 = time.perf_counter()
         updated_codes = 0
         updated_templates = 0
 
+        code_sql = (
+            "SELECT code, name, hint FROM icd10_codes;"
+            if force
+            else "SELECT code, name, hint FROM icd10_codes WHERE vector IS NULL;"
+        )
+        tpl_sql = (
+            "SELECT id, template_text FROM templates;"
+            if force
+            else "SELECT id, template_text FROM templates WHERE vector IS NULL;"
+        )
+
         with self._connect() as conn:
-            code_rows = conn.execute(
-                "SELECT code, name FROM icd10_codes WHERE vector IS NULL;"
-            ).fetchall()
+            code_rows = conn.execute(code_sql).fetchall()
+            tpl_rows = conn.execute(tpl_sql).fetchall()
+
+            if code_rows or tpl_rows:
+                print(
+                    f"[SemanticDatabase] Векторизация записей: кодов={len(code_rows)}, шаблонов={len(tpl_rows)}...",
+                    flush=True,
+                )
+
             for row in code_rows:
-                vec = vectorizer.encode(row["name"])
+                hint = (row["hint"] or "").strip()
+                text = f"{row['name']}. {hint}" if (include_hints and hint) else row["name"]
+                vec = vectorizer.encode(text)
                 conn.execute(
                     "UPDATE icd10_codes SET vector = ? WHERE code = ?;",
                     (self._pack_vector(vec), row["code"]),
                 )
                 updated_codes += 1
 
-            tpl_rows = conn.execute(
-                "SELECT id, template_text FROM templates WHERE vector IS NULL;"
-            ).fetchall()
             for row in tpl_rows:
                 vec = vectorizer.encode(row["template_text"])
                 conn.execute(
@@ -149,23 +172,31 @@ class SemanticDatabase:
 
             conn.commit()
 
+        if updated_codes or updated_templates:
+            print(
+                f"[SemanticDatabase] Векторизация завершена за {time.perf_counter() - t0:.2f} с.",
+                flush=True,
+            )
+
         return {"codes_vectorized": updated_codes, "templates_vectorized": updated_templates}
 
-    def find_diagnosis(
-        self, normalized_query: str, query_vector: list[float] | None = None
-    ) -> dict[str, Any] | None:
-        """Запрос № 1 к БД: векторный подбор кода МКБ-10 (если векторы есть) или поиск по словам."""
+    def find_top_diagnoses(
+        self,
+        normalized_query: str,
+        query_vector: list[float] | None = None,
+        top_k: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Запрос № 1 к БД: возвращает топ-K кандидатов МКБ-10 по сходству или ключевым словам."""
         query_words = [w for w in normalized_query.lower().split() if w]
         if not query_words and not query_vector:
-            return None
+            return []
 
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT code, rubric, name, hint, vector FROM icd10_codes ORDER BY code;"
             ).fetchall()
 
-        best_match: dict[str, Any] | None = None
-        best_score = 0.0
+        candidates: list[dict[str, Any]] = []
 
         for row in rows:
             if row["vector"] is not None and query_vector is not None:
@@ -199,19 +230,25 @@ class SemanticDatabase:
                 score = name_score + (matched_name_words / len(name_words)) + (0.3 * hint_hits)
                 search_mode = "keyword"
 
-            if score > best_score:
-                best_score = score
-                best_match = {
-                    "code": row["code"],
-                    "rubric": row["rubric"],
-                    "name": row["name"],
-                    "hint": row["hint"] or "Подсказка для кода пока не заполнена.",
-                    "has_vector": row["vector"] is not None,
-                    "search_mode": search_mode,
-                    "score": round(score, 4),
-                }
+            candidates.append({
+                "code": row["code"],
+                "rubric": row["rubric"],
+                "name": row["name"],
+                "hint": row["hint"] or "Подсказка для кода пока не заполнена.",
+                "has_vector": row["vector"] is not None,
+                "search_mode": search_mode,
+                "score": round(score, 4),
+            })
 
-        return best_match
+        candidates.sort(key=lambda item: (-item["score"], item["code"]))
+        return candidates[:top_k]
+
+    def find_diagnosis(
+        self, normalized_query: str, query_vector: list[float] | None = None
+    ) -> dict[str, Any] | None:
+        """Запрос № 1 к БД: подбор лучшего кода МКБ-10 и подсказки по тексту диагноза."""
+        top = self.find_top_diagnoses(normalized_query, query_vector=query_vector, top_k=1)
+        return top[0] if top else None
 
     def find_templates(
         self, icd_code: str, query_vector: list[float] | None = None
@@ -242,3 +279,21 @@ class SemanticDatabase:
             templates.sort(key=lambda item: -(item["score"] or 0.0))
 
         return templates
+
+    def get_all_embeddings(self) -> list[dict[str, Any]]:
+        """Выгружает все коды МКБ-10 с заполненными векторами для 2D-визуализации."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT code, rubric, name, hint, vector FROM icd10_codes WHERE vector IS NOT NULL ORDER BY code;"
+            ).fetchall()
+
+        return [
+            {
+                "code": row["code"],
+                "rubric": row["rubric"],
+                "name": row["name"],
+                "hint": row["hint"] or "",
+                "vector": self._unpack_vector(row["vector"]),
+            }
+            for row in rows
+        ]
